@@ -1,4 +1,4 @@
-name: Koboldcpp Windows
+name: Koboldcpp Windows (Tesla P100 sm_60 + AVX1)
 
 on:
   workflow_dispatch:
@@ -53,6 +53,486 @@ jobs:
         with:
           python-version: 3.8.10
 
+      - name: Apply Tesla P100 sm_60 & NoAVX2 Patches
+        shell: python
+        run: |
+          import difflib, os, re, sys
+
+          def apply_exact_sub(path, src, pattern, replacement, label, expected=1):
+              patched, count = re.subn(pattern, replacement, src, flags=re.MULTILINE)
+              if count != expected:
+                  print(f"[P100 Patch] ERROR ({label}) in {path}: expected {expected} match(es), got {count}", file=sys.stderr)
+                  sys.exit(1)
+              return patched
+
+          def write_if_changed(path, orig, new):
+              if new == orig:
+                  print(f"[P100 Patch] {path} unchanged.")
+                  return
+              with open(path, "w", encoding="utf-8", newline="") as f:
+                  f.write(new)
+              print(f"[P100 Patch] Successfully patched {path}.")
+              print("".join(difflib.unified_diff(orig.splitlines(True), new.splitlines(True), fromfile=path, tofile=path)))
+
+          # 0. Verify GP100 fp16 MMVQ kernel files are present
+          for req in ("ggml/src/ggml-cuda/mmvq-gp100.cuh", "ggml/src/ggml-cuda/mmvq-gp100.cu"):
+              if not os.path.isfile(req):
+                  print(f"[P100 Patch] ERROR: Missing required file {req}. Please upload it to the repository first.", file=sys.stderr)
+                  sys.exit(1)
+          print("[P100 Patch] Verified mmvq-gp100.cuh and mmvq-gp100.cu exist.")
+
+          # 1. common.cuh: (a) 4-insn PTX vmad dp4a for sm_60, (b) graph_epoch field for GP100 activation cache
+          common_path = "ggml/src/ggml-cuda/common.cuh"
+          with open(common_path, "r", encoding="utf-8", newline="") as f:
+              common_orig = f.read()
+          common_new = common_orig
+
+          if "vmad.s32.s32.s32" not in common_new:
+              common_new = apply_exact_sub(
+                  common_path, common_new,
+                  r"(#if\s+__CUDA_ARCH__\s*>=\s*GGML_CUDA_CC_DP4A\s*\|\|\s*defined\(GGML_USE_MUSA\)\r?\n"
+                  r"[ \t]*return\s+__dp4a\(a,\s*b,\s*c\);\r?\n)"
+                  r"(#else\b)",
+                  r"\1"
+                  "#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 600\n"
+                  "    int res = c;\n"
+                  "    asm(\"vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\" : \"+r\"(res) : \"r\"(a), \"r\"(b));\n"
+                  "    asm(\"vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\" : \"+r\"(res) : \"r\"(a), \"r\"(b));\n"
+                  "    asm(\"vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;\" : \"+r\"(res) : \"r\"(a), \"r\"(b));\n"
+                  "    asm(\"vmad.s32.s32.s32 %0, %1.b3, %2.b3, %0;\" : \"+r\"(res) : \"r\"(a), \"r\"(b));\n"
+                  "    return res;\n"
+                  r"\2",
+                  "common.cuh vmad dp4a"
+              )
+
+          if "uint64_t graph_epoch = 0;" not in common_new:
+              common_new = apply_exact_sub(
+                  common_path, common_new,
+                  r"(    int curr_stream_no = 0;\r?\n)",
+                  r"\1\n"
+                  "    // advanced on every graph_compute: lets the GP100 MMVQ path reuse an activation conversion\n"
+                  "    // only within one graph evaluation (mmvq-gp100.cu)\n"
+                  "    uint64_t graph_epoch = 0;\n",
+                  "common.cuh graph_epoch"
+              )
+          write_if_changed(common_path, common_orig, common_new)
+
+          # 2. vecdotq.cuh (qr0n 0001): don't recompute q8_1 block sum per row in Q4_K MMVQ (benefits MoE MUL_MAT_ID too)
+          vdq_path = "ggml/src/ggml-cuda/vecdotq.cuh"
+          with open(vdq_path, "r", encoding="utf-8", newline="") as f:
+              vdq_orig = f.read()
+          vdq_new = vdq_orig
+
+          if "q8_block_lead" not in vdq_new:
+              vdq_new = apply_exact_sub(
+                  vdq_path, vdq_new,
+                  r"(static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq\(\r?\n"
+                  r"    const int \* __restrict__ v, const int \* __restrict__ u, const uint8_t \* __restrict__ sc,\r?\n)"
+                  r"    const uint8_t \* __restrict__ m, const half2 & dm4, const float \* __restrict__ d8\) \{",
+                  r"\1"
+                  "    const uint8_t * __restrict__ m, const half2 & dm4, const float * __restrict__ d8,\n"
+                  "    const float * __restrict__ s8, const bool q8_block_lead) {",
+                  "vecdotq.cuh vmmq signature"
+              )
+              vdq_new = apply_exact_sub(
+                  vdq_path, vdq_new,
+                  r"        const int dot1 = ggml_cuda_dp4a\(v1i, u\[2\*i\+1\], ggml_cuda_dp4a\(v0i, u\[2\*i\+0\], 0\)\); // SIMD dot product\r?\n"
+                  r"        const int dot2 = ggml_cuda_dp4a\(0x01010101, u\[2\*i\+1\], ggml_cuda_dp4a\(0x01010101, u\[2\*i\+0\], 0\)\); // sum of u\r?\n\r?\n"
+                  r"        sumf_d \+= d8\[i\] \* \(dot1 \* sc\[i\]\);\r?\n"
+                  r"        sumf_m \+= d8\[i\] \* \(dot2 \* m\[i\]\);  // multiply constant part of q4_K with sum of q8_1 values",
+                  "        const int dot1 = ggml_cuda_dp4a(v1i, u[2*i+1], ggml_cuda_dp4a(v0i, u[2*i+0], 0)); // SIMD dot product\n\n"
+                  "        sumf_d += d8[i] * (dot1 * sc[i]);\n"
+                  "        if (q8_block_lead) {\n"
+                  "            sumf_m += s8[i] * m[i];  // q4_K min times the pre-computed sum of the q8_1 block\n"
+                  "        }",
+                  "vecdotq.cuh vmmq body"
+              )
+              vdq_new = apply_exact_sub(
+                  vdq_path, vdq_new,
+                  r"(static __device__ __forceinline__ float vec_dot_q4_K_q8_1\(\r?\n[\s\S]*?    float d8\[QR4_K\];\r?\n)",
+                  r"\1    float s8[QR4_K];\n",
+                  "vecdotq.cuh declare s8"
+              )
+              vdq_new = apply_exact_sub(
+                  vdq_path, vdq_new,
+                  r"(    const uint8_t \* sc = \(const uint8_t \*\)aux;\r?\n"
+                  r"    const uint8_t \* m  = sc \+ 2;\r?\n\r?\n)"
+                  r"    for \(int i = 0; i < QR4_K; \+\+i\) \{\r?\n"
+                  r"        const block_q8_1 \* bq8i = bq8_1 \+ bq8_offset \+ i;\r?\n"
+                  r"        d8\[i\] = __low2float\(bq8i->ds\);\r?\n",
+                  r"\1"
+                  "    const bool q8_block_lead = ((iqs/2) % 4) == 0;\n\n"
+                  "    for (int i = 0; i < QR4_K; ++i) {\n"
+                  "        const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;\n"
+                  "        d8[i] = __low2float(bq8i->ds);\n"
+                  "        s8[i] = __high2float(bq8i->ds);\n",
+                  "vecdotq.cuh load s8"
+              )
+              vdq_new = apply_exact_sub(
+                  vdq_path, vdq_new,
+                  r"return vec_dot_q4_K_q8_1_impl_vmmq\(v, u, sc, m, bq4_K->dm, d8\);",
+                  "return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8, s8, q8_block_lead);",
+                  "vecdotq.cuh call vmmq"
+              )
+          write_if_changed(vdq_path, vdq_orig, vdq_new)
+
+          # 3. mmvq.cu: (a) GP100 fp16 MMVQ dispatch, (b) MMVQ_PARAMETERS_PASCAL (qr0n 0002, compatible with MMVQ_PARAMETERS_PASCAL_DP4A)
+          mmvq_path = "ggml/src/ggml-cuda/mmvq.cu"
+          with open(mmvq_path, "r", encoding="utf-8", newline="") as f:
+              mmvq_orig = f.read()
+          mmvq_new = mmvq_orig
+
+          if '#include "mmvq-gp100.cuh"' not in mmvq_new:
+              mmvq_new = apply_exact_sub(
+                  mmvq_path, mmvq_new,
+                  r'(#include "mmvq\.cuh"\r?\n)',
+                  r'\1#include "mmvq-gp100.cuh"\n',
+                  "mmvq.cu include mmvq-gp100.cuh"
+              )
+
+          if "MMVQ_PARAMETERS_PASCAL," not in mmvq_new:
+              mmvq_new = apply_exact_sub(
+                  mmvq_path, mmvq_new,
+                  r"(    MMVQ_PARAMETERS_GENERIC = 0,\r?\n)",
+                  r"\1    MMVQ_PARAMETERS_PASCAL,\n",
+                  "mmvq.cu enum MMVQ_PARAMETERS_PASCAL"
+              )
+              mmvq_new = apply_exact_sub(
+                  mmvq_path, mmvq_new,
+                  r"(#elif defined\(__CUDA_ARCH__\) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA\r?\n"
+                  r"    return MMVQ_PARAMETERS_PASCAL_DP4A;\r?\n)",
+                  r"\1"
+                  "#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL\n"
+                  "    return MMVQ_PARAMETERS_PASCAL;\n",
+                  "mmvq.cu device table_id"
+              )
+              mmvq_new = apply_exact_sub(
+                  mmvq_path, mmvq_new,
+                  r"(    if \(GGML_CUDA_CC_IS_NVIDIA\(cc\) && ggml_cuda_highest_compiled_arch\(cc\) >= GGML_CUDA_CC_DP4A && ggml_cuda_highest_compiled_arch\(cc\) < GGML_CUDA_CC_VOLTA\) \{\r?\n"
+                  r"        return MMVQ_PARAMETERS_PASCAL_DP4A;\r?\n"
+                  r"    \}\r?\n)",
+                  r"\1"
+                  "    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_PASCAL) {\n"
+                  "        return MMVQ_PARAMETERS_PASCAL;\n"
+                  "    }\n",
+                  "mmvq.cu host table_id"
+              )
+              mmvq_new = apply_exact_sub(
+                  mmvq_path, mmvq_new,
+                  r"(static constexpr __host__ __device__ int calc_nwarps\(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false\) \{\r?\n)",
+                  r"\1"
+                  "    if (table_id == MMVQ_PARAMETERS_PASCAL) {\n"
+                  "        return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, halve_iters);\n"
+                  "    }\n",
+                  "mmvq.cu calc_nwarps pascal"
+              )
+              mmvq_new = apply_exact_sub(
+                  mmvq_path, mmvq_new,
+                  r"(static constexpr __host__ __device__ int calc_rows_per_block\(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1\) \{\r?\n)",
+                  r"\1"
+                  "    if (table_id == MMVQ_PARAMETERS_PASCAL) {\n"
+                  "        if (ncols_dst != 1) {\n"
+                  "            return calc_rows_per_block(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, nwarps);\n"
+                  "        }\n"
+                  "        if (small_k) {\n"
+                  "            return nwarps;\n"
+                  "        }\n"
+                  "        switch (type) {\n"
+                  "            case GGML_TYPE_Q2_K:\n"
+                  "            case GGML_TYPE_Q3_K:\n"
+                  "            case GGML_TYPE_Q4_K:\n"
+                  "            case GGML_TYPE_Q5_K:\n"
+                  "            case GGML_TYPE_Q6_K:\n"
+                  "                return 4;\n"
+                  "            default:\n"
+                  "                return 2;\n"
+                  "        }\n"
+                  "    }\n",
+                  "mmvq.cu calc_rows_per_block pascal"
+              )
+
+          if "ggml_cuda_gp100_mmvq_supported(" not in mmvq_new:
+              mmvq_new = apply_exact_sub(
+                  mmvq_path, mmvq_new,
+                  r"(    const int32_t \*  ids_d = ids \? \(const int32_t \*\)  ids->data : nullptr;\r?\n"
+                  r"    float         \*  dst_d =       \(float         \*\)  dst->data;\r?\n)",
+                  r"\1\n"
+                  "    if (ggml_cuda_gp100_mmvq_supported(ggml_cuda_info().devices[ctx.device].cc, src0, src1, ids, dst, fusion)) {\n"
+                  "        ggml_cuda_gp100_mmvq(ctx, src0, src1, dst, fusion);\n"
+                  "        return;\n"
+                  "    }\n",
+                  "mmvq.cu dispatch ggml_cuda_gp100_mmvq"
+              )
+          write_if_changed(mmvq_path, mmvq_orig, mmvq_new)
+
+          # 4. ggml-cuda.cu: increment graph_epoch per graph_compute
+          gcu_path = "ggml/src/ggml-cuda/ggml-cuda.cu"
+          with open(gcu_path, "r", encoding="utf-8", newline="") as f:
+              gcu_orig = f.read()
+          gcu_new = gcu_orig
+
+          if "cuda_ctx->graph_epoch++;" not in gcu_new:
+              gcu_new = apply_exact_sub(
+                  gcu_path, gcu_new,
+                  r"(static enum ggml_status ggml_backend_cuda_graph_compute\(ggml_backend_t backend, ggml_cgraph \* cgraph\) \{\r?\n"
+                  r"    ggml_backend_cuda_context \* cuda_ctx = \(ggml_backend_cuda_context \*\) backend->context;\r?\n\r?\n"
+                  r"    ggml_cuda_set_device\(cuda_ctx->device\);\r?\n)",
+                  r"\1    cuda_ctx->graph_epoch++;\n",
+                  "ggml-cuda.cu graph_epoch"
+              )
+          write_if_changed(gcu_path, gcu_orig, gcu_new)
+
+          # 5. fusion.cuh & fusion.cu (qr0n 0007 + 0020): GP100 SwiGLU fusion gate & fused RMS_NORM*weight activation cache
+          fcuh_path = "ggml/src/ggml-cuda/fusion.cuh"
+          with open(fcuh_path, "r", encoding="utf-8", newline="") as f:
+              fcuh_orig = f.read()
+          fcuh_new = fcuh_orig
+          if "dst_fused" not in fcuh_new:
+              fcuh_new = apply_exact_sub(
+                  fcuh_path, fcuh_new,
+                  r"bool ggml_cuda_should_fuse_mul_mat_vec_q\(const ggml_tensor \* tensor\);",
+                  "bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor,\n"
+                  "                                         const ggml_tensor * dst_fused = nullptr,\n"
+                  "                                         const ggml_cuda_mm_fusion_args_host * fusion = nullptr);",
+                  "fusion.cuh signature"
+              )
+          write_if_changed(fcuh_path, fcuh_orig, fcuh_new)
+
+          fcu_path = "ggml/src/ggml-cuda/fusion.cu"
+          with open(fcu_path, "r", encoding="utf-8", newline="") as f:
+              fcu_orig = f.read()
+          fcu_new = fcu_orig
+          if '#include "mmvq-gp100.cuh"' not in fcu_new:
+              fcu_new = apply_exact_sub(
+                  fcu_path, fcu_new,
+                  r'(#include "mmvq\.cuh"\r?\n)',
+                  r'\1#include "mmvq-gp100.cuh"\n',
+                  "fusion.cu include mmvq-gp100.cuh"
+              )
+              fcu_new = apply_exact_sub(
+                  fcu_path, fcu_new,
+                  r"bool ggml_cuda_should_fuse_mul_mat_vec_q\(const ggml_tensor \* tensor\) \{",
+                  "bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor,\n"
+                  "                                         const ggml_tensor * dst_fused,\n"
+                  "                                         const ggml_cuda_mm_fusion_args_host * fusion) {",
+                  "fusion.cu should_fuse_mul_mat_vec_q signature"
+              )
+              fcu_new = apply_exact_sub(
+                  fcu_path, fcu_new,
+                  r"    // fusion is not universally faster on Pascal\r?\n"
+                  r"    if \(cc < GGML_CUDA_CC_VOLTA\) \{\r?\n"
+                  r"        return false;\r?\n"
+                  r"    \}",
+                  "    // fusion is not universally faster on Pascal\n"
+                  "    if (cc == GGML_CUDA_CC_PASCAL) {\n"
+                  "        // GP100: only fuse when the fp16 MMVQ kernel handles this exact fusion (otherwise it falls back to int8)\n"
+                  "        if (tensor->op != GGML_OP_MUL_MAT || !dst_fused || !fusion ||\n"
+                  "            !ggml_cuda_gp100_mmvq_supported(cc, src0, src1, tensor->src[2], dst_fused, fusion)) {\n"
+                  "            return false;\n"
+                  "        }\n"
+                  "    } else if (cc < GGML_CUDA_CC_VOLTA) {\n"
+                  "        return false;\n"
+                  "    }",
+                  "fusion.cu pascal gate"
+              )
+              fcu_new = apply_exact_sub(
+                  fcu_path, fcu_new,
+                  r"            if \(ggml_cuda_should_fuse_mul_mat_vec_q\(up\)\) \{\r?\n"
+                  r"                ggml_cuda_mm_fusion_args_host fusion_data\{\};\r?\n"
+                  r"                fusion_data\.gate       = gate->src\[0\];\r?\n"
+                  r"                fusion_data\.x_scale    = ggml_get_src_scale\(up, 0\);\r?\n"
+                  r"                fusion_data\.gate_scale = ggml_get_src_scale\(gate, 0\);\r?\n"
+                  r"                fusion_data\.glu_op     = ggml_get_glu_op\(glu\);\r?\n"
+                  r"                fusion_data\.glu_limit  = ggml_get_op_params_f32\(glu, 3\);\r?\n\r?\n"
+                  r"                ggml_cuda_mul_mat_vec_q\(\*cuda_ctx, src0, src1, ids, glu, &fusion_data\);\r?\n"
+                  r"                fused_mul_mat_vec = true;\r?\n"
+                  r"                fused_node_count  = 3;\r?\n"
+                  r"                break;\r?\n"
+                  r"            \}",
+                  "            if (true) {\n"
+                  "                ggml_cuda_mm_fusion_args_host fusion_data{};\n"
+                  "                fusion_data.gate       = gate->src[0];\n"
+                  "                fusion_data.x_scale    = ggml_get_src_scale(up, 0);\n"
+                  "                fusion_data.gate_scale = ggml_get_src_scale(gate, 0);\n"
+                  "                fusion_data.glu_op     = ggml_get_glu_op(glu);\n"
+                  "                fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);\n"
+                  "                if (ggml_cuda_should_fuse_mul_mat_vec_q(up, glu, &fusion_data)) {\n"
+                  "                    ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);\n"
+                  "                    fused_mul_mat_vec = true;\n"
+                  "                    fused_node_count  = 3;\n"
+                  "                    break;\n"
+                  "                }\n"
+                  "            }",
+                  "fusion.cu pass fusion_data to should_fuse"
+              )
+              fcu_new = apply_exact_sub(
+                  fcu_path, fcu_new,
+                  r"    if \(ggml_cuda_can_fuse\(cgraph, i, \{ GGML_OP_RMS_NORM, GGML_OP_MUL \}, \{\}\)\) \{\r?\n"
+                  r"        ggml_cuda_op_rms_norm_fused\(\*cuda_ctx, node, cgraph->nodes\[i \+ 1\]\);\r?\n"
+                  r"        return 1;\r?\n"
+                  r"    \}",
+                  "    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {\n"
+                  "        if (!ggml_cuda_gp100_rms_norm_mul(*cuda_ctx, node, cgraph->nodes[i + 1], false)) {\n"
+                  "            ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);\n"
+                  "        }\n"
+                  "        return 1;\n"
+                  "    }",
+                  "fusion.cu gp100 rms_norm_mul"
+              )
+          write_if_changed(fcu_path, fcu_orig, fcu_new)
+
+          # 6. allreduce.cu (qr0n 0003 + 0004): enable Pascal internal AllReduce + dual copy-engine H2D stream for -sm tensor
+          ar_path = "ggml/src/ggml-cuda/allreduce.cu"
+          with open(ar_path, "r", encoding="utf-8", newline="") as f:
+              ar_orig = f.read()
+          ar_new = ar_orig
+          if "GGML_CUDA_AR_SPIN_BACKOFF_CYCLES" not in ar_new:
+              ar_new = apply_exact_sub(
+                  ar_path, ar_new,
+                  r"(static constexpr size_t GGML_CUDA_AR_ARRIVAL_STRIDE = 64;\r?\n)",
+                  r"\1\n"
+                  "// Pre-Volta spin backoff (~100 ns at P100 boost clock), replacing __nanosleep(100).\n"
+                  "static constexpr long long GGML_CUDA_AR_SPIN_BACKOFF_CYCLES = 128;\n",
+                  "allreduce.cu backoff const"
+              )
+              ar_new = apply_exact_sub(
+                  ar_path, ar_new,
+                  r"(#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA\r?\n"
+                  r"            __nanosleep\(100\);\r?\n"
+                  r"#else\r?\n)"
+                  r"            NO_DEVICE_CODE;\r?\n",
+                  r"\1"
+                  "            const long long t_wait_0 = clock64();\n"
+                  "            while (clock64() - t_wait_0 < GGML_CUDA_AR_SPIN_BACKOFF_CYCLES) {\n"
+                  "                // busy-wait\n"
+                  "            }\n",
+                  "allreduce.cu clock64 backoff"
+              )
+              ar_new = apply_exact_sub(
+                  ar_path, ar_new,
+                  r"        if \(cc < GGML_CUDA_CC_VOLTA\) \{\r?\n"
+                  r"            GGML_LOG_DEBUG\(\"%s: internal AllReduce requires compute capability >= %d \"\r?\n"
+                  r"                           \"\(device %d has cc=%d\); falling back\\n\",\r?\n"
+                  r"                           __func__, GGML_CUDA_CC_VOLTA, devices\[i\], cc\);\r?\n"
+                  r"            return nullptr;\r?\n"
+                  r"        \}",
+                  "        if (cc < GGML_CUDA_CC_PASCAL) {\n"
+                  "            GGML_LOG_DEBUG(\"%s: internal AllReduce requires compute capability >= %d \"\n"
+                  "                           \"(device %d has cc=%d); falling back\\\\n\",\n"
+                  "                           __func__, GGML_CUDA_CC_PASCAL, devices[i], cc);\n"
+                  "            return nullptr;\n"
+                  "        }",
+                  "allreduce.cu pascal init gate"
+              )
+              ar_new = apply_exact_sub(
+                  ar_path, ar_new,
+                  r"(    cudaStream_t             streams\[GGML_CUDA_MAX_DEVICES\];   // non-blocking\r?\n)",
+                  r"\1    cudaStream_t             streams_h2d[GGML_CUDA_MAX_DEVICES]; // non-blocking (stage 2 H2D)\n",
+                  "allreduce.cu streams_h2d field"
+              )
+              ar_new = apply_exact_sub(
+                  ar_path, ar_new,
+                  r"(        p->streams\[i\] = stream;\r?\n)",
+                  r"\1\n"
+                  "        cudaStream_t stream_h2d = nullptr;\n"
+                  "        if (cudaStreamCreateWithFlags(&stream_h2d, cudaStreamNonBlocking) != cudaSuccess) {\n"
+                  "            GGML_LOG_ERROR(\"%s: cudaStreamCreateWithFlags (h2d) failed for device %d\\\\n\",\n"
+                  "                           __func__, p->devices[i]);\n"
+                  "            ggml_cuda_ar_pipeline_free(p);\n"
+                  "            return nullptr;\n"
+                  "        }\n"
+                  "        p->streams_h2d[i] = stream_h2d;\n",
+                  "allreduce.cu create streams_h2d"
+              )
+              ar_new = apply_exact_sub(
+                  ar_path, ar_new,
+                  r"(        if \(p->streams\[i\]\) \{\r?\n"
+                  r"            ggml_cuda_set_device\(p->devices\[i\]\);\r?\n"
+                  r"            CUDA_CHECK\(cudaStreamSynchronize\(p->streams\[i\]\)\);\r?\n"
+                  r"        \}\r?\n)",
+                  r"\1"
+                  "        if (p->streams_h2d[i]) {\n"
+                  "            ggml_cuda_set_device(p->devices[i]);\n"
+                  "            CUDA_CHECK(cudaStreamSynchronize(p->streams_h2d[i]));\n"
+                  "        }\n",
+                  "allreduce.cu sync streams_h2d"
+              )
+              ar_new = apply_exact_sub(
+                  ar_path, ar_new,
+                  r"(        if \(p->streams\[i\]\) \{\r?\n"
+                  r"            ggml_cuda_set_device\(p->devices\[i\]\);\r?\n"
+                  r"            CUDA_CHECK\(cudaStreamDestroy\(p->streams\[i\]\)\);\r?\n"
+                  r"        \}\r?\n)",
+                  r"\1"
+                  "        if (p->streams_h2d[i]) {\n"
+                  "            ggml_cuda_set_device(p->devices[i]);\n"
+                  "            CUDA_CHECK(cudaStreamDestroy(p->streams_h2d[i]));\n"
+                  "        }\n",
+                  "allreduce.cu destroy streams_h2d"
+              )
+              ar_new = apply_exact_sub(
+                  ar_path, ar_new,
+                  r"        ggml_cuda_set_device\(p->devices\[i\]\);\r?\n\r?\n"
+                  r"        // Wait for the previous AR's add_kernel \(on the compute stream\) to\r?\n"
+                  r"        // finish reading dev_tmp before our H2D overwrites it\.  No-op on the\r?\n"
+                  r"        // first copy_impl call\.\r?\n"
+                  r"        if \(p->dev_tmp_kernel_done_valid\) \{\r?\n"
+                  r"            CUDA_CHECK\(cudaStreamWaitEvent\(p->streams\[i\], p->dev_tmp_kernel_done\[i\]\)\);\r?\n"
+                  r"        \}\r?\n\r?\n"
+                  r"        for \(size_t c = 0; c < copy_chunks; \+\+c\) \{\r?\n"
+                  r"            const size_t offset = c \* chunk_bytes;\r?\n"
+                  r"            const size_t this_bytes = \(nbytes - offset\) < chunk_bytes \?\r?\n"
+                  r"                \(nbytes - offset\) : chunk_bytes;\r?\n\r?\n"
+                  r"            CUDA_CHECK\(cudaStreamWaitEvent\(p->streams\[i\], p->ev_pool\[peer\]\[slot\]\.cpy\[c\]\)\);\r?\n"
+                  r"            CUDA_CHECK\(cudaMemcpyAsync\(\r?\n"
+                  r"                p->dev_tmp\[i\] \+ offset, p->host_large\[peer\]\.host \+ offset, this_bytes,\r?\n"
+                  r"                cudaMemcpyHostToDevice, p->streams\[i\]\)\);\r?\n"
+                  r"        \}\r?\n\r?\n"
+                  r"        // Mark our reads of host_large\[peer\] complete so peer's next AR can\r?\n"
+                  r"        // safely overwrite it\.\r?\n"
+                  r"        CUDA_CHECK\(cudaEventRecord\(p->host_large_read_done\[i\], p->streams\[i\]\)\);\r?\n\r?\n"
+                  r"        // Hand off from AR stream \(copy engine\) to compute stream: compute\r?\n"
+                  r"        // stream waits for all H2Ds to finish, then runs the add_kernel\.\r?\n"
+                  r"        CUDA_CHECK\(cudaEventRecord\(p->ev_pool\[i\]\[slot\]\.h2d, p->streams\[i\]\)\);\r?\n"
+                  r"        CUDA_CHECK\(cudaStreamWaitEvent\(cuda_ctx\[i\]->stream\(\), p->ev_pool\[i\]\[slot\]\.h2d\)\);",
+                  "        ggml_cuda_set_device(p->devices[i]);\n"
+                  "        cudaStream_t h2d_stream = p->streams_h2d[i];\n\n"
+                  "        if (p->dev_tmp_kernel_done_valid) {\n"
+                  "            CUDA_CHECK(cudaStreamWaitEvent(h2d_stream, p->dev_tmp_kernel_done[i]));\n"
+                  "        }\n\n"
+                  "        for (size_t c = 0; c < copy_chunks; ++c) {\n"
+                  "            const size_t offset = c * chunk_bytes;\n"
+                  "            const size_t this_bytes = (nbytes - offset) < chunk_bytes ?\n"
+                  "                (nbytes - offset) : chunk_bytes;\n\n"
+                  "            CUDA_CHECK(cudaStreamWaitEvent(h2d_stream, p->ev_pool[peer][slot].cpy[c]));\n"
+                  "            CUDA_CHECK(cudaMemcpyAsync(\n"
+                  "                p->dev_tmp[i] + offset, p->host_large[peer].host + offset, this_bytes,\n"
+                  "                cudaMemcpyHostToDevice, h2d_stream));\n"
+                  "        }\n\n"
+                  "        CUDA_CHECK(cudaEventRecord(p->host_large_read_done[i], h2d_stream));\n"
+                  "        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].h2d, h2d_stream));\n"
+                  "        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].h2d));\n"
+                  "        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].cpy[copy_chunks - 1]));",
+                  "allreduce.cu use h2d_stream"
+              )
+          write_if_changed(ar_path, ar_orig, ar_new)
+
+          # 7. koboldcpp.py: allow AVX1-only CPUs (no AVX2) to auto-select CUDA in mainline build
+          kcpp_path = "koboldcpp.py"
+          with open(kcpp_path, "r", encoding="utf-8", newline="") as f:
+              kcpp_orig = f.read()
+          kcpp_new = kcpp_orig
+
+          if "eligible_cuda = (cpusupport<2) # P100 no-AVX2 build" not in kcpp_new:
+              kcpp_new = apply_exact_sub(
+                  kcpp_path, kcpp_new,
+                  r"eligible_cuda\s*=\s*\(\s*cpusupport\s*<\s*1\s+and\s+not\s+is_oldpc_ver\s*\)\s+or\s+\(\s*cpusupport\s*<\s*2\s+and\s+is_oldpc_ver\s*\)",
+                  "eligible_cuda = (cpusupport<2) # P100 no-AVX2 build",
+                  "koboldcpp.py eligible_cuda",
+                  expected=2
+              )
+          write_if_changed(kcpp_path, kcpp_orig, kcpp_new)
+
       - name: Install python dependencies
         run: |
           python -m pip install --upgrade pip
@@ -75,8 +555,8 @@ jobs:
           :CheckProcess
           tasklist /FI "IMAGENAME eq %ProcessName%" | find /I "%ProcessName%" >nul
           if %errorlevel%==0 (
-              ping 127.0.0.1 /n 5 >nul
-              goto CheckProcess
+            ping 127.0.0.1 /n 5 >nul
+            goto CheckProcess
           )
           echo VS2019 Setup completed
           exit /b 0
@@ -109,33 +589,30 @@ jobs:
       - name: Build Non-CUDA
         id: make_build
         run: |
-          make LLAMA_VULKAN=1 LLAMA_PORTABLE=1 -j ${env:NUMBER_OF_PROCESSORS}
+          make LLAMA_VULKAN=1 LLAMA_PORTABLE=1 -j ${env:NUMBER_OF_PROCESSORS} LLAMA_NOAVX2=1
 
       - name: Build CUDA
         id: cmake_build
+        env:
+          KCPP_CUDA_ROOT: ${{ steps.cuda-toolkit.outputs.CUDA_PATH }}
         run: |
-          mkdir build
-          cd build
-          cmake .. -DLLAMA_CUBLAS=ON -DCMAKE_SYSTEM_VERSION="10.0.19041.0"
-          cmake --build . --config Release -j 2
-          cd ..
+          cmake -S . -B build -G "Visual Studio 16 2019" -A x64 -T "cuda=$env:KCPP_CUDA_ROOT" "-DCUDAToolkit_ROOT=$env:KCPP_CUDA_ROOT" "-DKCPP_CUDA_EXPECTED_VERSION=12.1" -DLLAMA_CUBLAS=ON -DLLAMA_AVX=ON -DLLAMA_AVX2=OFF -DLLAMA_FMA=OFF -DCMAKE_CUDA_ARCHITECTURES="60-real" -DCMAKE_SYSTEM_VERSION="10.0.19041.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release -j 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # note: The libraries that come from the github cuda directory seem to be larger, so they are not recommended
-      # - name: Download CuBLAS Libraries
-      #   run: |
-      #     curl -L https://github.com/LostRuins/koboldcpp/releases/download/cuda11_cublas_libraries/cublas64_11.dll --output cublas64_11.dll
-      #     curl -L https://github.com/LostRuins/koboldcpp/releases/download/cuda11_cublas_libraries/cublasLt64_11.dll --output cublasLt64_11.dll
-      #     ls
-      - name: Copy CuBLAS Libraries
+      - name: Copy CUDA 12.1 Runtime and CuBLAS Libraries
+        env:
+          KCPP_CUDA_ROOT: ${{ steps.cuda-toolkit.outputs.CUDA_PATH }}
         run: |
-          copy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.1\bin\cublasLt64_12.dll" .
-          copy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.1\bin\cublas64_12.dll" .
+          Copy-Item -LiteralPath (Join-Path $env:KCPP_CUDA_ROOT "bin\cublasLt64_12.dll") -Destination . -Force -ErrorAction Stop
+          Copy-Item -LiteralPath (Join-Path $env:KCPP_CUDA_ROOT "bin\cublas64_12.dll") -Destination . -Force -ErrorAction Stop
+          Copy-Item -LiteralPath (Join-Path $env:KCPP_CUDA_ROOT "bin\cudart64_12.dll") -Destination . -Force -ErrorAction Stop
           ls
 
       - name: Package PyInstallers
         id: make_pyinstaller
         run: |
-          ./make_pyinstaller.bat
           ./make_pyinstaller_cuda.bat
 
       - name: Save artifact
@@ -143,86 +620,3 @@ jobs:
         with:
           name: kcpp_windows_pyinstallers
           path: dist/
-
-      - name: Generate VK Instructions
-        id: gen_vk_instructions
-        run: |
-          echo "If you cannot compile vulkan shaders yourself with glslc, you can manually patch in precompiled vulkan shader source files. Copy ggml-vulkan-shaders.cpp and ggml-vulkan-shaders.hpp to the ggml/src subdirectory in KoboldCpp source files before building." > vulkan-readme.txt
-
-      - name: Upload to GitHub Rolling Release
-        if: ${{ inputs.commit_hash == '' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload rolling dist/koboldcpp.exe --clobber
-          gh release upload rolling dist/koboldcpp-nocuda.exe --clobber
-
-      - name: Save Standalone Vulkan Shaders
-        uses: actions/upload-artifact@v6
-        with:
-          name: vulkan_precompiled_shaders
-          path: |
-            ggml/src/ggml-vulkan-shaders.cpp
-            ggml/src/ggml-vulkan-shaders.hpp
-            vulkan-readme.txt
-
-      - name: Build Tools
-        id: make_tools
-        run: |
-          make tools -j 4
-          New-Item -ItemType Directory -Path legacy
-          Copy-Item quantize_gpt2.exe -Destination legacy
-          Copy-Item quantize_gptj.exe -Destination legacy
-          Copy-Item quantize_mpt.exe -Destination legacy
-          Copy-Item quantize_neox.exe -Destination legacy
-          Copy-Item otherarch/tools/convert_hf_gpt2.py -Destination legacy
-          Copy-Item otherarch/tools/convert_hf_gptj.py -Destination legacy
-          Copy-Item otherarch/tools/convert_hf_mpt.py -Destination legacy
-          Copy-Item otherarch/tools/convert_hf_neox.py -Destination legacy
-          Copy-Item otherarch/tools/convert_llama_ggml_to_gguf.py -Destination legacy
-          Copy-Item otherarch/tools/convert_pt_rwkv.py -Destination legacy
-        shell: pwsh
-
-      - name: Upload Tools
-        uses: actions/upload-artifact@v6
-        with:
-          name: koboldcpp_tools
-          path: |
-            gguf-split.exe
-            quantize_gguf.exe
-            whispermain.exe
-            sdmain.exe
-            ttsmain.exe
-            convert_hf_to_gguf.py
-            convert_hf_to_gguf_update.py
-            conversion
-            gguf-py
-            legacy
-
-      - name: Package Tools Release
-        shell: pwsh
-        run: |
-          Compress-Archive `
-            -Path `
-              gguf-split.exe,
-              quantize_gguf.exe,
-              whispermain.exe,
-              sdmain.exe,
-              ttsmain.exe,
-              convert_hf_to_gguf.py,
-              convert_hf_to_gguf_update.py,
-              conversion,
-              gguf-py,
-              legacy `
-            -DestinationPath koboldcpp_tools.zip `
-            -Force
-
-      - name: Upload tools to GitHub Rolling Tools Release
-        if: ${{ inputs.commit_hash == '' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
-        run: |
-          gh release upload kcpp_tools_rolling `
-            koboldcpp_tools.zip `
-            --clobber
