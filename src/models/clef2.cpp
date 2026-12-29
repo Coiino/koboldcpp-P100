@@ -63,7 +63,7 @@ llama_model_clef2::graph::graph(const llm_graph_params & params) : llama_model_q
             cur = build_layer_attn(nullptr, nullptr, inp_kpool, cur, inp_pos, il);
         }
 
-        res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+        res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il, attn_mix.inject_scale);
 
         hc_mix ffn_mix = build_hc_mix(res_hc,
                 model.layers[il].hc_ffn_norm,
@@ -76,7 +76,7 @@ llama_model_clef2::graph::graph(const llm_graph_params & params) : llama_model_q
         cur = build_layer_ffn(ffn_mix.cur, il);
         cb(cur, "ffn_out", il);
 
-        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il, ffn_mix.inject_scale);
         cb(res_hc, "l_last", il);
     }
 

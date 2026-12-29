@@ -1085,7 +1085,8 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
                 if (cc >= GGML_CUDA_CC_TURING) {
                     return ne11 <= 4;
                 }
-                return ne11 <= 3;
+                // no tensor cores, the alternative is cuBLAS
+                return ne11 <= MMVF_MAX_BATCH_SIZE;
             } else if (GGML_CUDA_CC_IS_AMD(cc)) {
                 if (fp32_mma_hardware_available(cc)) {
                     return ne11 <= 3;

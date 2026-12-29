@@ -136,9 +136,24 @@ struct rms_norm_convert_dst {
     int64_t     stride_sample  = 0;
 };
 
+// the DSV4_HC_POST in front of the norm (identity comb), see ggml_cuda_op_hc_post_rms_norm_mul
+struct rms_norm_pre_hc {
+    const float * x;      // block output, element (col, token) at col + token*sx1
+    int64_t       sx1;
+    const float * res;    // residual, element (col, stream, token) at col + stream*sr1 + token*sr2
+    int64_t       sr1;
+    int64_t       sr2;
+    const float * post;   // weights, element (stream, token) at stream*sp0 + token*sp1
+    int64_t       sp0;
+    int64_t       sp1;
+    float         gate_in;
+    float         gate_out;
+    bool          gated;
+};
+
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
 // T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
-template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void>
+template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void, bool do_pre_hc = false>
 static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *     x,
                                     T *           dst,
                                     const int     ncols,
@@ -165,7 +180,10 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                                     const uint3   add_nchannels_packed = make_uint3(0, 0, 0),
                                     const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
                                     const float   scale_out            = 1.0f,
-                                    const rms_norm_convert_dst<T_convert> convert = {}) {
+                                    const rms_norm_convert_dst<T_convert> convert = {},
+                                    // do_pre_hc: x is the DSV4_HC_POST output, computed here and stored to pre_dst
+                                    float *       pre_dst              = nullptr,
+                                    const rms_norm_pre_hc pre_hc       = {}) {
     constexpr bool do_convert = !std::is_void_v<T_convert>;
     ggml_cuda_pdl_lc();
     const int nrows = gridDim.x;
@@ -176,6 +194,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
     static_assert(!do_convert || std::is_same_v<T_convert, block_q8_1>, "only q8_1 conversion is supported");
     static_assert(!do_convert || (do_vec && block_size % 8 == 0), "q8_1 output needs the vec path, 8 lanes per block");
+    static_assert(!do_pre_hc || std::is_same_v<T, float>, "fusing the preceding hc_post is F32 only");
 
     extern __shared__ float s_sum[];
 
@@ -186,6 +205,21 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
         for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
             const T * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
             T       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
+
+            [[maybe_unused]] const float * pre_ac   = nullptr;
+            [[maybe_unused]] const float * pre_bc   = nullptr;
+            [[maybe_unused]] float *       pre_dstc = nullptr;
+            [[maybe_unused]] float         hc_p     = 0.0f;
+            if constexpr (do_pre_hc) {
+                // row is the stream, channel the token; the same expressions as dsv4_hc_post
+                pre_ac   = pre_hc.x   + channel*pre_hc.sx1;
+                pre_bc   = pre_hc.res + row*pre_hc.sr1 + channel*pre_hc.sr2;
+                pre_dstc = pre_dst + sample*stride_sample + channel*stride_channel + row*stride_row;
+                hc_p     = pre_hc.post[row*pre_hc.sp0 + channel*pre_hc.sp1];
+                if (pre_hc.gated) {
+                    hc_p = pre_hc.gate_out * (1.0f / (1.0f + expf(-(pre_hc.gate_in * hc_p))));
+                }
+            }
 
             [[maybe_unused]] const float * mulc = nullptr;
             if constexpr (do_multiply) {
@@ -214,7 +248,15 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                 for (int k = 0; k < vpt; k++) {
                     const int i = tid + k*block_size;
                     if (i < ncols4) {
-                        xs[k] = rms_norm_load4(xc, i);
+                        if constexpr (do_pre_hc) {
+                            const float4 a = ((const float4 *) pre_ac)[i];
+                            const float4 r = ((const float4 *) pre_bc)[i];
+                            xs[k] = make_float4(__fmaf_rn(a.x, hc_p, r.x), __fmaf_rn(a.y, hc_p, r.y),
+                                                __fmaf_rn(a.z, hc_p, r.z), __fmaf_rn(a.w, hc_p, r.w));
+                            ((float4 *) pre_dstc)[i] = xs[k];
+                        } else {
+                            xs[k] = rms_norm_load4(xc, i);
+                        }
                         tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
                     }
                 }
@@ -305,7 +347,13 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                 float tmp = 0.0f; // partial sum for thread in warp
 
                 for (int col = tid; col < ncols; col += block_size) {
-                    const float xi = ggml_cuda_cast<float>(xc[col]);
+                    float xi;
+                    if constexpr (do_pre_hc) {
+                        xi            = __fmaf_rn(pre_ac[col], hc_p, pre_bc[col]);
+                        pre_dstc[col] = xi;
+                    } else {
+                        xi = ggml_cuda_cast<float>(xc[col]);
+                    }
                     tmp += xi * xi;
                 }
 
@@ -563,16 +611,17 @@ static void group_norm_f32_cuda(
     do { \
         const dim3 block_dims(BLOCK_SIZE, 1, 1); \
         const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
-        ggml_cuda_kernel_launch(rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, T_convert>, launch_params, \
+        ggml_cuda_kernel_launch(rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, T_convert, do_pre_hc>, launch_params, \
             x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, \
             mul, mul_stride_row, mul_stride_channel, mul_stride_sample, \
             mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, \
             add, add_stride_row, add_stride_channel, add_stride_sample, \
-            add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out, convert); \
+            add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out, convert, \
+            pre_dst, pre_hc); \
     } while (0)
 
 // returns false (and launches nothing) only with T_convert when the row does not take the vec path
-template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, typename T_convert = void, typename T>
+template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, typename T_convert = void, bool do_pre_hc = false, typename T>
 static bool rms_norm_f32_dispatch(
         const dim3     blocks_num,
         const ggml_tensor * x_t,   T * dst,       const int ncols, const int nchannels, const int nsamples,
@@ -581,7 +630,8 @@ static bool rms_norm_f32_dispatch(
         const uint3    mul_ncols_packed, const uint3 mul_nrows_packed, const uint3 mul_nchannels_packed, const uint3 mul_nsamples_packed,
         const ggml_tensor * add_t, const int64_t add_stride_row, const int64_t add_stride_channel, const int64_t add_stride_sample,
         const uint3    add_ncols_packed, const uint3 add_nrows_packed, const uint3 add_nchannels_packed, const uint3 add_nsamples_packed,
-        cudaStream_t   stream, const float scale_out = 1.0f, const rms_norm_convert_dst<T_convert> convert = {}) {
+        cudaStream_t   stream, const float scale_out = 1.0f, const rms_norm_convert_dst<T_convert> convert = {},
+        float * pre_dst = nullptr, const rms_norm_pre_hc pre_hc = {}) {
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
 
@@ -1171,4 +1221,75 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t s03 = nb03 / ts0;
 
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
+}
+
+bool ggml_cuda_op_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx,
+                                       ggml_tensor *               hc_post,
+                                       const ggml_tensor *         gate_scale_in,
+                                       const ggml_tensor *         gate_scale_out,
+                                       ggml_tensor *               rms,
+                                       ggml_tensor *               mul_tensor) {
+    const ggml_tensor * x        = hc_post->src[0];
+    const ggml_tensor * residual = hc_post->src[1];
+    const bool          gated    = gate_scale_out != nullptr;
+    const ggml_tensor * post     = gated
+        ? (gate_scale_in != nullptr ? gate_scale_in->src[0] : gate_scale_out->src[0]->src[0])
+        : hc_post->src[2];
+
+    const ggml_tensor * mul_src = mul_tensor->src[0] == rms ? mul_tensor->src[1] : mul_tensor->src[0];
+
+    if (hc_post->src[3] != nullptr || rms->src[0] != hc_post ||
+            x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ||
+            hc_post->type != GGML_TYPE_F32 || rms->type != GGML_TYPE_F32 || mul_tensor->type != GGML_TYPE_F32 ||
+            mul_src->type != GGML_TYPE_F32 || !ggml_is_contiguous(hc_post) || !ggml_is_contiguous(mul_tensor) ||
+            x->nb[0] != sizeof(float) || residual->nb[0] != sizeof(float) || mul_src->nb[0] != sizeof(float) ||
+            hc_post->ne[3] != 1 || x->ne[1] != hc_post->ne[2] || residual->ne[0] != hc_post->ne[0] || !ggml_are_same_shape(mul_tensor, hc_post)) {
+        return false;
+    }
+
+    const int64_t ncols = hc_post->ne[0];
+    // decide float4 as rms_norm_f32_dispatch does, then require the hc_post operands to load as float4 too:
+    // the other path would pick another block size and reorder the sum
+    bool vec = ncols % 4 == 0 && ncols > 0 && ((uintptr_t) mul_tensor->data % 16) == 0 && ggml_cuda_is_aligned(hc_post, 16) &&
+               (int64_t) mul_src->ne[0] == ncols && ggml_cuda_is_aligned(mul_src, 16);
+    if (vec && (!ggml_cuda_is_aligned(x, 16) || !ggml_cuda_is_aligned(residual, 16) ||
+                (x->nb[1] / sizeof(float)) % 4 != 0 || (residual->nb[1] / sizeof(float)) % 4 != 0 ||
+                (residual->nb[2] / sizeof(float)) % 4 != 0)) {
+        return false;
+    }
+
+    float eps = 0.0f;
+    memcpy(&eps, rms->op_params, sizeof(float));
+
+    rms_norm_pre_hc pre = {};
+    pre.x        = (const float *) x->data;
+    pre.sx1      = x->nb[1] / sizeof(float);
+    pre.res      = (const float *) residual->data;
+    pre.sr1      = residual->nb[1] / sizeof(float);
+    pre.sr2      = residual->nb[2] / sizeof(float);
+    pre.post     = (const float *) post->data;
+    pre.sp0      = post->nb[0] / sizeof(float);
+    pre.sp1      = post->nb[1] / sizeof(float);
+    pre.gated    = gated;
+    pre.gate_in  = (gated && gate_scale_in != nullptr) ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f;
+    pre.gate_out = gated ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
+
+    const int64_t ne01 = hc_post->ne[1];
+    const int64_t ne02 = hc_post->ne[2];
+    const int64_t ne03 = hc_post->ne[3];
+    const int64_t s01  = hc_post->nb[1] / sizeof(float);
+    const int64_t s02  = hc_post->nb[2] / sizeof(float);
+    const int64_t s03  = hc_post->nb[3] / sizeof(float);
+
+    const dim3  blocks_num(ne01, MIN(ne02, UINT16_MAX), MIN(ne03, UINT16_MAX));
+    const uint3 zero_packed = make_uint3(0, 0, 0);
+
+    rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false, float, void, /*do_pre_hc*/true>(
+        blocks_num, hc_post, (float *) mul_tensor->data, ncols, ne02, ne03, s01, s02, s03, eps,
+        mul_src, mul_src->nb[1] / sizeof(float), mul_src->nb[2] / sizeof(float), mul_src->nb[3] / sizeof(float),
+        init_fastdiv_values((uint32_t) mul_src->ne[0]), init_fastdiv_values((uint32_t) mul_src->ne[1]),
+        init_fastdiv_values((uint32_t) mul_src->ne[2]), init_fastdiv_values((uint32_t) mul_src->ne[3]),
+        nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed, ctx.stream(), 1.0f, {},
+        (float *) hc_post->data, pre);
+    return true;
 }

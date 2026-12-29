@@ -60,6 +60,13 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
 
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
     return __dp4a(a, b, c);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 600
+    int res = c;
+    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;" : "+r"(res) : "r"(a), "r"(b));
+    asm("vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;" : "+r"(res) : "r"(a), "r"(b));
+    asm("vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;" : "+r"(res) : "r"(a), "r"(b));
+    asm("vmad.s32.s32.s32 %0, %1.b3, %2.b3, %0;" : "+r"(res) : "r"(a), "r"(b));
+    return res;
 #else // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
     const int8_t * a8 = (const int8_t *) &a;
     const int8_t * b8 = (const int8_t *) &b;

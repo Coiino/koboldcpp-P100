@@ -194,6 +194,10 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    // advanced on every graph_compute: lets the GP100 MMVQ path reuse an activation conversion
+    // only within one graph evaluation (mmvq-gp100.cu)
+    uint64_t graph_epoch = 0;
+
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
