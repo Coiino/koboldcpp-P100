@@ -79,6 +79,7 @@ jobs:
               ("ggml/src/ggml-cuda/fusion.cu", "ggml_cuda_match_hc_post_rms_norm", "fusion.cu super-hybrid"),
               ("src/models/qwen4exp.cpp", "gate_shexp", "qwen4exp #59/#60"),
               ("src/models/clef2.cpp", "attn_mix.inject_scale", "clef2 #59 signature"),
+              ("koboldcpp.py", "eligible_cuda = (cpusupport<2)", "AVX1 auto-select CUDA"),
           ]
 
           failed = False
@@ -98,7 +99,7 @@ jobs:
           if failed:
               print("[P100 Verify] ABORT: One or more P100 patch files were not uploaded correctly.", file=sys.stderr)
               sys.exit(1)
-          print("[P100 Verify] All 20 super-hybrid P100 patch checks PASSED!")
+          print("[P100 Verify] All 21 super-hybrid P100 patch checks PASSED!")
 
       - name: Install python dependencies
         run: |

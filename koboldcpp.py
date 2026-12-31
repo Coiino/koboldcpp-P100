@@ -2243,7 +2243,7 @@ def auto_set_backend_cli():
     # check for avx2 and avx support
     is_oldpc_ver = "Use CPU" not in runopts #on oldcpu ver, default lib does not exist
     cpusupport = old_cpu_check() # 0 if has avx2, 1 if has avx, 2 if has nothing
-    eligible_cuda = (cpusupport<1 and not is_oldpc_ver) or (cpusupport<2 and is_oldpc_ver)
+    eligible_cuda = (cpusupport<2) # P100 no-AVX2 build
     if not eligible_cuda:
         if cpusupport==1:
             args.noavx2 = True
@@ -10999,7 +10999,7 @@ def show_gui():
             # check for avx2 and avx support
             is_oldpc_ver = "Use CPU" not in runopts #on oldcpu ver, default lib does not exist
             cpusupport = old_cpu_check() # 0 if has avx2, 1 if has avx, 2 if has nothing
-            eligible_cuda = (cpusupport<1 and not is_oldpc_ver) or (cpusupport<2 and is_oldpc_ver)
+            eligible_cuda = (cpusupport<2) # P100 no-AVX2 build
 
             #autopick cublas if suitable, requires at least 3.5GB VRAM to auto pick
             #we do not want to autoselect hip/cublas if the user has already changed their desired backend!
